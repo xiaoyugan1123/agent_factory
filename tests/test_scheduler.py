@@ -424,3 +424,135 @@ class TestResumeProject:
         state_after = gated_scheduler.store.load_state(pid)
         assert state_after.stages["release"]["status"] == "success"
         assert state_after.current_stage == "release"  # 已是最后一阶段
+
+
+class TestTokenBudget:
+    """Token 预算强制检查测试"""
+
+    @pytest.fixture
+    def budget_scheduler(self, tmp_path):
+        """含闸门配置的调度器（research 阶段闸门条件宽松）"""
+        import yaml
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        (config_dir / "pipeline.yaml").write_text(
+            yaml.safe_dump({
+                "stages": {
+                    "research": {"quality_gates": []},
+                    "analysis": {"quality_gates": []},
+                },
+            }, allow_unicode=True),
+            encoding="utf-8",
+        )
+        return AgentFactoryScheduler(root_dir=str(tmp_path))
+
+    def test_累计未超预算_正常推进(self, budget_scheduler, monkeypatch):
+        budget_scheduler.create_project("测试产品", "构想")
+        monkeypatch.setattr(
+            budget_scheduler, "_auto_execute",
+            lambda t, p, s: StageResult(
+                project_id=t.project_id, stage=t.stage, status="success",
+                next_stage=Stage(t.stage).next().value,
+                metrics={"tokens_used": 10000},  # 远低于 500000
+            ),
+        )
+        result = budget_scheduler.process_stage()
+        assert result.status == "success"
+        assert result.next_stage == "analysis"
+
+    def test_累计超预算_阻止推进(self, budget_scheduler, monkeypatch):
+        pid = budget_scheduler.create_project("测试产品", "构想")
+        monkeypatch.setattr(
+            budget_scheduler, "_auto_execute",
+            lambda t, p, s: StageResult(
+                project_id=t.project_id, stage=t.stage, status="success",
+                next_stage=Stage(t.stage).next().value,
+                metrics={"tokens_used": 600000},  # 超过默认 500000
+            ),
+        )
+        result = budget_scheduler.process_stage()
+        assert result.status == "needs_review"
+        assert result.next_stage == ""
+        assert any("预算超标" in e for e in result.errors)
+
+    def test_末阶段不检查预算(self, budget_scheduler, monkeypatch):
+        """release 没有 next_stage，不触发预算检查"""
+        pid = budget_scheduler.create_project("测试产品", "构想")
+        # 先消费 research 入队任务（不执行完，直接创建 release 并手动入队）
+        budget_scheduler.queue.dequeue("research")  # 丢弃 research 任务
+
+        # 手动推进到 release
+        state = budget_scheduler.store.load_state(pid)
+        state.current_stage = "release"
+        state.stages["release"] = {"status": "pending", "artifacts": [], "summary": ""}
+        state.stages["research"]["status"] = "success"
+        budget_scheduler.store.save_state(pid, state)
+
+        monkeypatch.setattr(
+            budget_scheduler, "_auto_execute",
+            lambda t, p, s: StageResult(
+                project_id=t.project_id, stage=t.stage, status="success",
+                next_stage="",  # 末阶段无后继
+                metrics={"tokens_used": 999999},
+            ),
+        )
+        # 使用 process_stage(pid, "release") 直接入队+执行
+        result = budget_scheduler.process_stage(project_id=pid, stage="release")
+        assert result.status == "success"  # 不检查预算
+
+    def test_跨阶段累计超预算(self, budget_scheduler, monkeypatch):
+        """前一阶段已有用量，当前再加 → 累计超标"""
+        pid = budget_scheduler.create_project("测试产品", "构想")
+
+        # 先完成 research（写入 400000 tokens 到 state），推进到 analysis
+        monkeypatch.setattr(
+            budget_scheduler, "_auto_execute",
+            lambda t, p, s: StageResult(
+                project_id=t.project_id, stage=t.stage, status="success",
+                next_stage=Stage(t.stage).next().value,
+                metrics={"tokens_used": 400000},
+            ),
+        )
+        budget_scheduler.process_stage()  # research → success
+
+        # 手动入队 analysis + 立即执行（会用到上面的 monkeypatch → 400000 tokens）
+        # 累计 400000+400000=800000 > 500000 → needs_review
+        result = budget_scheduler.process_stage(project_id=pid, stage="analysis")
+        assert result.status == "needs_review"
+        assert any("800000" in e for e in result.errors)
+
+    def test_自定义budget生效(self, budget_scheduler, monkeypatch):
+        """task.config.budget_tokens 覆盖默认值"""
+        pid = budget_scheduler.create_project("测试产品", "构想")
+        # 修改入队任务的 config
+        tasks = budget_scheduler.queue.peek("research")
+        task = tasks[0]
+        task.config["budget_tokens"] = 10000  # 降低预算
+        task_files = list((budget_scheduler.queue.root / "research").glob("*.json"))
+        task_files[0].write_text(task.to_json(), encoding="utf-8")
+
+        monkeypatch.setattr(
+            budget_scheduler, "_auto_execute",
+            lambda t, p, s: StageResult(
+                project_id=t.project_id, stage=t.stage, status="success",
+                next_stage=Stage(t.stage).next().value,
+                metrics={"tokens_used": 15000},  # 超过 10000 自定义预算
+            ),
+        )
+        result = budget_scheduler.process_stage()
+        assert result.status == "needs_review"
+        assert any("15000" in e for e in result.errors)
+        assert any("10000" in e for e in result.errors)
+
+    def test_metrics无tokens字段_不计入累计(self, budget_scheduler, monkeypatch):
+        budget_scheduler.create_project("测试产品", "构想")
+        monkeypatch.setattr(
+            budget_scheduler, "_auto_execute",
+            lambda t, p, s: StageResult(
+                project_id=t.project_id, stage=t.stage, status="success",
+                next_stage=Stage(t.stage).next().value,
+                metrics={},  # 无 tokens_used
+            ),
+        )
+        result = budget_scheduler.process_stage()
+        assert result.status == "success"

@@ -286,3 +286,61 @@ class TestQueueStoreTimestampFilter:
         result = queue_store.dequeue("research")
         assert result is not None
         assert result.project_id == "bad-date"
+
+
+class TestQueueStoreConcurrency:
+    """并发安全验证：多线程同时 enqueue/dequeue 不丢任务不重复"""
+
+    def test_并发enqueue不丢失(self, queue_store):
+        import threading
+        errors = []
+
+        def enqueue_n(n):
+            for i in range(n):
+                try:
+                    queue_store.enqueue(
+                        "research",
+                        ProjectTask(
+                            project_id=f"p{threading.get_ident()}-{i}",
+                            stage="research",
+                        ),
+                    )
+                except Exception as e:
+                    errors.append(str(e))
+
+        threads = [threading.Thread(target=enqueue_n, args=(50,)) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors
+        # 4 线程 × 50 = 200 条任务
+        assert queue_store.queue_depth("research") == 200
+
+    def test_并发dequeue不重复消费(self, queue_store):
+        import threading
+
+        # 先写入 100 条
+        for i in range(100):
+            queue_store.enqueue("research", ProjectTask(project_id=f"p{i}", stage="research"))
+
+        consumed_ids = []
+        id_lock = threading.Lock()
+
+        def consume():
+            while True:
+                task = queue_store.dequeue("research")
+                if task is None:
+                    break
+                with id_lock:
+                    consumed_ids.append(task.project_id)
+
+        threads = [threading.Thread(target=consume) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        # 每个任务只被消费一次，无重复无丢失
+        assert sorted(consumed_ids) == sorted([f"p{i}" for i in range(100)])

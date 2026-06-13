@@ -105,6 +105,7 @@ class AgentFactoryScheduler:
                 result = self._execute_via_claude(task)
                 result = self._apply_quality_gate(task, result)
                 result = self._apply_retry(task, result)
+                result = self._check_budget(task, result)
                 self.store.update_stage(task.project_id, result)
                 return result
 
@@ -152,6 +153,34 @@ class AgentFactoryScheduler:
             self.queue.dead_letter(task, "; ".join(result.errors))
             result.errors.append("重试次数已耗尽，已移入死信队列")
             print(f"   [✗] 重试次数已耗尽 ({task.retry_count}/{task.max_retries})，已移入死信队列")
+
+        return result
+
+    def _check_budget(self, task: ProjectTask, result: StageResult) -> StageResult:
+        """检查 Token 预算：累计用量超限则阻止推进"""
+        if result.status != "success":
+            return result
+        if not result.next_stage:
+            return result  # 末阶段不检查
+
+        state = self.store.load_state(task.project_id)
+        if not state:
+            return result
+
+        budget = task.config.get("budget_tokens", 500000)
+
+        # 累计所有阶段的 token 用量（包括当前阶段）
+        total = result.metrics.get("tokens_used", 0)
+        for s_info in state.stages.values():
+            total += s_info.get("metrics", {}).get("tokens_used", 0)
+
+        if total > budget:
+            result.status = "needs_review"
+            result.next_stage = ""
+            result.errors.append(
+                f"Token 预算超标: 累计 {total} > 预算 {budget}，需人工复核"
+            )
+            print(f"   [⚠] Token 预算超标 ({total}/{budget}) → 阻止推进")
 
         return result
 

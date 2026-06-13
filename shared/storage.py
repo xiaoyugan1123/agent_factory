@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from filelock import FileLock
+
 from .schemas import ProjectState, ProjectTask, StageResult, Stage, TaskStatus
 
 
@@ -66,6 +68,7 @@ class ProjectStore:
             "status": result.status,
             "summary": result.summary,
             "artifacts": result.artifacts,
+            "metrics": result.metrics,
             "completed_at": result.completed_at,
             "errors": result.errors,
         }
@@ -124,44 +127,53 @@ class QueueStore:
         self.root.mkdir(parents=True, exist_ok=True)
         for stage in Stage:
             (self.root / stage.value).mkdir(exist_ok=True)
+        # 每个阶段一个锁文件，防止多进程并发消费
+        self._lock_dir = self.root / ".locks"
+        self._lock_dir.mkdir(exist_ok=True)
+
+    def _lock_for(self, stage: str) -> FileLock:
+        """获取某阶段的文件锁"""
+        return FileLock(self._lock_dir / f"{stage}.lock")
 
     def enqueue(self, stage: str, task: ProjectTask) -> str:
-        """将任务推入队列"""
-        queue_dir = self.root / stage
-        # 使用时间戳 + 项目 ID 作为文件名，保证顺序
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-        task_file = queue_dir / f"{timestamp}_{task.project_id}.json"
-        task_file.write_text(task.to_json(), encoding="utf-8")
-        return str(task_file)
+        """将任务推入队列（线程/进程安全）"""
+        with self._lock_for(stage):
+            queue_dir = self.root / stage
+            # 使用时间戳 + 项目 ID 作为文件名，保证顺序
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+            task_file = queue_dir / f"{timestamp}_{task.project_id}.json"
+            task_file.write_text(task.to_json(), encoding="utf-8")
+            return str(task_file)
 
     def dequeue(self, stage: str) -> Optional[ProjectTask]:
-        """从队列取出下一个到期任务（FIFO，跳过未到 not_before 时间的重试任务）"""
-        queue_dir = self.root / stage
-        tasks = sorted(queue_dir.glob("*.json"))
-        if not tasks:
-            return None
+        """从队列取出下一个到期任务（线程/进程安全，FIFO，跳过未到时间的重试任务）"""
+        with self._lock_for(stage):
+            queue_dir = self.root / stage
+            tasks = sorted(queue_dir.glob("*.json"))
+            if not tasks:
+                return None
 
-        now = datetime.now(timezone.utc)
-        for task_file in tasks:
-            try:
-                task = ProjectTask.from_json(task_file.read_text(encoding="utf-8"))
-            except Exception:
-                # 损坏文件跳过（后续可移入死信，当前保守处理）
-                continue
-
-            # 重试任务还未到 backoff 时间，跳过
-            if task.not_before:
+            now = datetime.now(timezone.utc)
+            for task_file in tasks:
                 try:
-                    not_before = datetime.fromisoformat(task.not_before)
-                    if not_before > now:
-                        continue
-                except ValueError:
-                    pass  # 时间解析失败则跳过过滤
+                    task = ProjectTask.from_json(task_file.read_text(encoding="utf-8"))
+                except Exception:
+                    # 损坏文件跳过（后续可移入死信，当前保守处理）
+                    continue
 
-            task_file.unlink()  # 消费后删除
-            return task
+                # 重试任务还未到 backoff 时间，跳过
+                if task.not_before:
+                    try:
+                        not_before = datetime.fromisoformat(task.not_before)
+                        if not_before > now:
+                            continue
+                    except ValueError:
+                        pass  # 时间解析失败则跳过过滤
 
-        return None
+                task_file.unlink()  # 消费后删除
+                return task
+
+            return None
 
     def peek(self, stage: str, limit: int = 10) -> list[ProjectTask]:
         """查看队列中的任务（不消费）"""

@@ -1,0 +1,9 @@
+# Agent Factory 全局设置
+
+global:
+  max_concurrent_projects: 3
+  token_budget_per_project: 500000
+  default_model_family: claude
+  log_level: INFO
+  output_dir: projects
+  poll_interval: 10

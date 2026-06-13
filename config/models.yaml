@@ -1,0 +1,29 @@
+# AI 模型阶梯配置
+# 按阶段分配合适的模型，平衡成本与质量
+
+models:
+  default: claude-sonnet-4-6
+
+  tiers:
+    budget:
+      model: claude-haiku-4-5
+      max_tokens: 4096
+      description: 简单任务，低延迟低成本
+
+    standard:
+      model: claude-sonnet-4-6
+      max_tokens: 8192
+      description: 常规分析、设计任务
+
+    premium:
+      model: claude-opus-4-8
+      max_tokens: 16384
+      description: 复杂架构设计、关键决策
+
+  stage_mapping:
+    research: standard
+    analysis: standard
+    design: premium
+    develop: standard
+    test: standard
+    release: budget
