@@ -135,16 +135,33 @@ class QueueStore:
         return str(task_file)
 
     def dequeue(self, stage: str) -> Optional[ProjectTask]:
-        """从队列取出下一个任务（FIFO）"""
+        """从队列取出下一个到期任务（FIFO，跳过未到 not_before 时间的重试任务）"""
         queue_dir = self.root / stage
         tasks = sorted(queue_dir.glob("*.json"))
         if not tasks:
             return None
 
-        task_file = tasks[0]
-        task = ProjectTask.from_json(task_file.read_text(encoding="utf-8"))
-        task_file.unlink()  # 消费后删除
-        return task
+        now = datetime.now(timezone.utc)
+        for task_file in tasks:
+            try:
+                task = ProjectTask.from_json(task_file.read_text(encoding="utf-8"))
+            except Exception:
+                # 损坏文件跳过（后续可移入死信，当前保守处理）
+                continue
+
+            # 重试任务还未到 backoff 时间，跳过
+            if task.not_before:
+                try:
+                    not_before = datetime.fromisoformat(task.not_before)
+                    if not_before > now:
+                        continue
+                except ValueError:
+                    pass  # 时间解析失败则跳过过滤
+
+            task_file.unlink()  # 消费后删除
+            return task
+
+        return None
 
     def peek(self, stage: str, limit: int = 10) -> list[ProjectTask]:
         """查看队列中的任务（不消费）"""
@@ -159,6 +176,22 @@ class QueueStore:
     def all_depths(self) -> dict:
         """所有队列的深度"""
         return {stage.value: self.queue_depth(stage.value) for stage in Stage}
+
+    def dead_letter(self, task: ProjectTask, reason: str = ""):
+        """将任务移入死信队列"""
+        dl_dir = self.root / "dead-letter"
+        dl_dir.mkdir(exist_ok=True)
+        task.quality_checks["_dead_reason"] = reason
+        task.quality_checks["_dead_at"] = datetime.now(timezone.utc).isoformat()
+        dl_file = dl_dir / f"{task.project_id}.dead.json"
+        dl_file.write_text(task.to_json(), encoding="utf-8")
+
+    def dead_letter_count(self) -> int:
+        """死信队列中任务数"""
+        dl_dir = self.root / "dead-letter"
+        if not dl_dir.exists():
+            return 0
+        return len(list(dl_dir.glob("*.dead.json")))
 
 
 class KnowledgeBase:

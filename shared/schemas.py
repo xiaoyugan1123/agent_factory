@@ -60,6 +60,7 @@ class ProjectTask:
     config: dict = field(default_factory=dict)
     retry_count: int = 0
     max_retries: int = 3
+    not_before: str = ""  # ISO timestamp，dequeue 跳过 not_before > now 的任务（重试 backoff）
     quality_checks: dict = field(default_factory=dict)
 
     def to_json(self) -> str:

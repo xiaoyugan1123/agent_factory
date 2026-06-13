@@ -3,6 +3,8 @@
 全部使用 tmp_path fixture 隔离文件系统。
 """
 
+from datetime import datetime, timezone, timedelta
+
 import pytest
 
 from shared.schemas import ProjectTask, StageResult, ProjectState, Stage
@@ -200,3 +202,87 @@ class TestKnowledgeBase:
     def test_search_knowledge_无命中返回空(self, knowledge_base):
         knowledge_base.add_best_practice("topic1", "无关内容")
         assert knowledge_base.search_knowledge("不存在的关键词xyz") == []
+
+
+class TestQueueStoreDeadLetter:
+    def test_dead_letter_写入(self, queue_store):
+        task = ProjectTask(project_id="p1", stage="research")
+        queue_store.dead_letter(task, "测试失败原因")
+        assert queue_store.dead_letter_count() == 1
+
+    def test_dead_letter_记录原因和时间(self, queue_store):
+        task = ProjectTask(project_id="p1", stage="research")
+        queue_store.dead_letter(task, "超时")
+        assert "_dead_reason" in task.quality_checks
+        assert task.quality_checks["_dead_reason"] == "超时"
+        assert "_dead_at" in task.quality_checks
+
+    def test_dead_letter_count_空目录(self, queue_store):
+        assert queue_store.dead_letter_count() == 0
+
+    def test_multiple_dead_letter(self, queue_store):
+        queue_store.dead_letter(ProjectTask(project_id="p1", stage="research"), "原因1")
+        queue_store.dead_letter(ProjectTask(project_id="p2", stage="design"), "原因2")
+        assert queue_store.dead_letter_count() == 2
+
+
+class TestQueueStoreTimestampFilter:
+    def test_dequeue_跳过未来not_before(self, queue_store):
+        """payload 还未到达重试时间，应被跳过，取下一个"""
+        now = datetime.now(timezone.utc)
+        # 第一个任务 1 小时后才能重试
+        t1 = ProjectTask(
+            project_id="future",
+            stage="research",
+            not_before=(now + timedelta(hours=1)).isoformat(),
+        )
+        t2 = ProjectTask(project_id="ready", stage="research")
+        queue_store.enqueue("research", t1)
+        queue_store.enqueue("research", t2)
+
+        result = queue_store.dequeue("research")
+        assert result.project_id == "ready"  # 跳过 t1
+
+    def test_dequeue_全部未到期返回None(self, queue_store):
+        now = datetime.now(timezone.utc)
+        t1 = ProjectTask(
+            project_id="p1",
+            stage="research",
+            not_before=(now + timedelta(hours=2)).isoformat(),
+        )
+        queue_store.enqueue("research", t1)
+        assert queue_store.dequeue("research") is None
+
+    def test_dequeue_not_before已到期_可取(self, queue_store):
+        now = datetime.now(timezone.utc)
+        t1 = ProjectTask(
+            project_id="expired",
+            stage="research",
+            not_before=(now - timedelta(seconds=5)).isoformat(),
+        )
+        queue_store.enqueue("research", t1)
+        result = queue_store.dequeue("research")
+        assert result is not None
+        assert result.project_id == "expired"
+
+    def test_dequeue_not_before为空_正常取走(self, queue_store):
+        queue_store.enqueue("research", ProjectTask(project_id="normal", stage="research"))
+        assert queue_store.dequeue("research") is not None
+
+    def test_dequeue_损坏JSON_跳过(self, queue_store):
+        """队列中存在损坏文件时跳过，不影响后续任务"""
+        queue_dir = queue_store.root / "research"
+        # 文件名需按字典序排在正常任务之前，才会先被尝试读取
+        (queue_dir / "0000_bad.json").write_text("这不是json", encoding="utf-8")
+        queue_store.enqueue("research", ProjectTask(project_id="good", stage="research"))
+        result = queue_store.dequeue("research")
+        assert result is not None
+        assert result.project_id == "good"
+
+    def test_dequeue_not_before无效时间格式_跳过过滤(self, queue_store):
+        """非法 not_before 字符串不阻塞任务提取"""
+        t1 = ProjectTask(project_id="bad-date", stage="research", not_before="invalid-date")
+        queue_store.enqueue("research", t1)
+        result = queue_store.dequeue("research")
+        assert result is not None
+        assert result.project_id == "bad-date"

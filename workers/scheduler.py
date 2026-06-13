@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import json
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 # 添加项目根目录到 Python 路径
@@ -101,6 +102,7 @@ class AgentFactoryScheduler:
 
                 result = self._execute_via_claude(task)
                 result = self._apply_quality_gate(task, result)
+                result = self._apply_retry(task, result)
                 self.store.update_stage(task.project_id, result)
                 return result
 
@@ -125,6 +127,37 @@ class AgentFactoryScheduler:
             print(f"   [✓] {report.summary()}")
 
         return result
+
+    def _apply_retry(self, task: ProjectTask, result: StageResult) -> StageResult:
+        """对失败结果做重试或移入死信队列。needs_review 不触发重试。"""
+        if result.status == "needs_review":
+            return result  # 人工复核，不自动重试
+
+        if result.status != "failed":
+            return result
+
+        if task.retry_count < task.max_retries:
+            task.retry_count += 1
+            backoff = self._backoff_for(task.stage)
+            task.not_before = (
+                datetime.now(timezone.utc) + timedelta(seconds=backoff)
+            ).isoformat()
+            self.queue.enqueue(task.stage, task)
+            msg = f"[自动重试 {task.retry_count}/{task.max_retries}] backoff={backoff}s"
+            result.errors.append(msg)
+            print(f"   [↻] {msg}")
+        else:
+            self.queue.dead_letter(task, "; ".join(result.errors))
+            result.errors.append("重试次数已耗尽，已移入死信队列")
+            print(f"   [✗] 重试次数已耗尽 ({task.retry_count}/{task.max_retries})，已移入死信队列")
+
+        return result
+
+    def _backoff_for(self, stage: str) -> int:
+        """从 pipeline.yaml 取该阶段的 retry.backoff，默认 60s（与 pipeline.yaml 一致）"""
+        stage_cfg = self.gate._stages.get(stage, {}) or {}
+        retry_cfg = stage_cfg.get("retry", {}) or {}
+        return retry_cfg.get("backoff", 60)
 
     def _execute_via_claude(self, task: ProjectTask) -> StageResult:
         """通过 Claude Code 执行一个阶段任务

@@ -226,7 +226,7 @@ class TestQualityGateIntegration:
         assert state.current_stage == Stage.ANALYSIS.value
 
     def test_失败结果_不触发闸门(self, gated_scheduler, monkeypatch):
-        """非 success 的结果不应被闸门改写状态"""
+        """非 success 的结果不应被闸门改写状态。retry 逻辑会追加重试信息。"""
         gated_scheduler.create_project("测试产品", "构想")
         monkeypatch.setattr(
             gated_scheduler, "_auto_execute",
@@ -237,7 +237,9 @@ class TestQualityGateIntegration:
         )
         result = gated_scheduler.process_stage()
         assert result.status == "failed"
-        assert result.errors == ["执行出错"]  # 未被追加闸门原因
+        assert "执行出错" in result.errors  # 原始错误保留
+        # 会触发自动重试（retry_count=0 < max_retries=3）
+        assert any("自动重试" in e for e in result.errors)
 
 
 class TestAutoExecute:
@@ -257,3 +259,92 @@ class TestAutoExecute:
         prompt_file.write_text("prompt", encoding="utf-8")
 
         assert scheduler._auto_execute(task, prompt_file, stage_dir) is None
+
+
+class TestRetryAndDeadLetter:
+    """重试与死信队列集成测试"""
+
+    @pytest.fixture
+    def rt_scheduler(self, tmp_path):
+        """含 pipeline 配置（定义 backoff）的调度器"""
+        import yaml
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        (config_dir / "pipeline.yaml").write_text(
+            yaml.safe_dump({
+                "stages": {
+                    "research": {
+                        "retry": {"max_retries": 2, "backoff": 30},
+                    },
+                },
+            }, allow_unicode=True),
+            encoding="utf-8",
+        )
+        return AgentFactoryScheduler(root_dir=str(tmp_path))
+
+    def test_retry_count_递增_任务重新入队(self, rt_scheduler, monkeypatch):
+        """失败 & retry_count < max_retries → 重入队，not_before 设为未来"""
+        rt_scheduler.create_project("测试产品", "构想")
+        monkeypatch.setattr(
+            rt_scheduler, "_auto_execute",
+            lambda t, p, s: StageResult(
+                project_id=t.project_id, stage=t.stage, status="failed",
+                errors=["网络超时"],
+            ),
+        )
+        result = rt_scheduler.process_stage()
+        assert result.status == "failed"
+        # 重试信息 (task.max_retries 默认 3，与 pipeline 的 retry.max_retries 独立)
+        assert any("自动重试 1/3" in e for e in result.errors)
+        # 队列有重试任务
+        assert rt_scheduler.queue.queue_depth("research") == 1
+        # 任务有 retry_count 和 not_before
+        tasks = rt_scheduler.queue.peek("research")
+        assert tasks[0].retry_count == 1
+        assert tasks[0].not_before  # backoff=30s 后的时间
+
+    def test_retry超限_移入死信(self, rt_scheduler, monkeypatch):
+        """retry_count 已达 max_retries → 死信队列"""
+        pid = rt_scheduler.create_project("测试产品", "构想")
+        # 手动把 retry_count 提高到上限 (ProjectTask.max_retries 默认=3)
+        tasks = rt_scheduler.queue.peek("research")
+        task = tasks[0]
+        task.retry_count = 3  # = max_retries 默认值
+        task_file = list((rt_scheduler.queue.root / "research").glob("*.json"))[0]
+        task_file.write_text(task.to_json(), encoding="utf-8")
+
+        monkeypatch.setattr(
+            rt_scheduler, "_auto_execute",
+            lambda t, p, s: StageResult(
+                project_id=t.project_id, stage=t.stage, status="failed",
+                errors=["持续失败"],
+            ),
+        )
+        result = rt_scheduler.process_stage()
+        assert result.status == "failed"
+        assert any("死信" in e for e in result.errors)
+        assert rt_scheduler.queue.dead_letter_count() == 1
+
+    def test_needs_review_不触发重试(self, gated_scheduler, monkeypatch):
+        """闸门未过→needs_review，不应被 retry 逻辑改写"""
+        gated_scheduler.create_project("测试产品", "构想")
+        # 返回 success 但 metrics 不达标 → 闸门会置 needs_review
+        monkeypatch.setattr(
+            gated_scheduler, "_auto_execute",
+            lambda t, p, s: StageResult(
+                project_id=t.project_id, stage=t.stage, status="success",
+                next_stage=Stage(t.stage).next().value,
+                metrics={"data_sources": 0, "competitors": 0},
+            ),
+        )
+        result = gated_scheduler.process_stage()
+        assert result.status == "needs_review"
+        # 不应该有重试消息
+        assert not any("重试" in e for e in result.errors)
+        assert not any("死信" in e for e in result.errors)
+
+    def test_backoff_for_从pipeline读取(self, rt_scheduler):
+        assert rt_scheduler._backoff_for("research") == 30
+
+    def test_backoff_for_未知阶段默认60(self, rt_scheduler):
+        assert rt_scheduler._backoff_for("unknown_stage") == 60
