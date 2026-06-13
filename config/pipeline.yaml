@@ -63,7 +63,7 @@ stages:
 
   test:
     queue: test
-    worker: workers.test.TestWorker
+    worker: workers.test.TestingWorker
     input: source_code + design_docs
     output_artifacts:
       - test_report.md           # 测试报告

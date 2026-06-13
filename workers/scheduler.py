@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from shared.schemas import ProjectTask, StageResult, Stage, TaskStatus, ProjectConfig
 from shared.storage import ProjectStore, QueueStore, KnowledgeBase
 from shared.quality_gates import QualityGate
+from workers import get_worker
 
 
 class AgentFactoryScheduler:
@@ -42,6 +43,7 @@ class AgentFactoryScheduler:
         self.queue = QueueStore(str(self.root / "queues"))
         self.kb = KnowledgeBase(str(self.root / "knowledge"))
         self.gate = QualityGate(str(self.root / "config" / "pipeline.yaml"))
+        self._worker_cache: dict[str, object] = {}
 
     def create_project(self, product_name: str, product_description: str, **kwargs) -> str:
         """创建新项目并推入调研队列"""
@@ -154,10 +156,13 @@ class AgentFactoryScheduler:
         return result
 
     def _backoff_for(self, stage: str) -> int:
-        """从 pipeline.yaml 取该阶段的 retry.backoff，默认 60s（与 pipeline.yaml 一致）"""
-        stage_cfg = self.gate._stages.get(stage, {}) or {}
-        retry_cfg = stage_cfg.get("retry", {}) or {}
-        return retry_cfg.get("backoff", 60)
+        """从 Worker 或 pipeline.yaml 取该阶段的 retry.backoff，默认 60s"""
+        try:
+            return self._get_worker(stage).retry_config.get("backoff", 60)
+        except Exception:
+            stage_cfg = self.gate._stages.get(stage, {}) or {}
+            retry_cfg = stage_cfg.get("retry", {}) or {}
+            return retry_cfg.get("backoff", 60)
 
     def resume_project(self, project_id: str, action: str = "approve"):
         """恢复 needs_review 阶段：approve（审批放行推进）或 rerun（重新入队执行）"""
@@ -304,9 +309,27 @@ class AgentFactoryScheduler:
 
         return None
 
-    def _build_stage_prompt(self, task: ProjectTask) -> str:
-        """为每个阶段构建 Claude Code 提示"""
+    def _get_worker(self, stage: str):
+        """获取阶段对应 Worker（带缓存）"""
+        if stage not in self._worker_cache:
+            pipeline = str(self.root / "config" / "pipeline.yaml")
+            self._worker_cache[stage] = get_worker(stage, pipeline_config=pipeline)
+        return self._worker_cache[stage]
 
+    def _build_stage_prompt(self, task: ProjectTask) -> str:
+        """为每个阶段构建 Claude Code 提示（优先用 Worker，回退到硬编码）"""
+        try:
+            worker = self._get_worker(task.stage)
+            base = worker.build_prompt(task)
+            # 注入存储路径（Worker 不依赖 ProjectStore）
+            result_path = self.store.get_project_dir(task.project_id) / task.stage / "result.json"
+            return base + f"\n\n> 结果写入: `{result_path}`"
+        except Exception:
+            pass  # Worker 不可用时走硬编码回退
+        return self._build_stage_prompt_fallback(task)
+
+    def _build_stage_prompt_fallback(self, task: ProjectTask) -> str:
+        """硬编码回退提示（Worker 不可用时使用）"""
         prompts = {
             Stage.RESEARCH.value: f"""# 市场调研任务
 
