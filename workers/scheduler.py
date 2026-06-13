@@ -159,6 +159,49 @@ class AgentFactoryScheduler:
         retry_cfg = stage_cfg.get("retry", {}) or {}
         return retry_cfg.get("backoff", 60)
 
+    def resume_project(self, project_id: str, action: str = "approve"):
+        """恢复 needs_review 阶段：approve（审批放行推进）或 rerun（重新入队执行）"""
+        state = self.store.load_state(project_id)
+        if not state:
+            raise ValueError(f"项目不存在: {project_id}")
+
+        current = state.current_stage
+        stage_info = state.stages.get(current, {})
+        if stage_info.get("status") != "needs_review":
+            raise ValueError(
+                f"阶段 {current} 状态为 {stage_info.get('status')}，"
+                f"只有 needs_review 阶段可以恢复"
+            )
+
+        if action == "approve":
+            result = StageResult(
+                project_id=project_id,
+                stage=current,
+                status="success",
+                summary=(stage_info.get("summary") or "") + "\n[人工审批放行]",
+                next_stage=Stage(current).next().value if Stage(current).next() else "",
+                recommendations=["人工审批放行，闸门条件已覆盖"],
+            )
+            self.store.update_stage(project_id, result)
+            print(f"[✓] {project_id}: {current} 人工审批通过 → {result.next_stage or '完成'}")
+
+        elif action == "rerun":
+            task = ProjectTask(
+                project_id=project_id,
+                stage=current,
+                product_idea=state.product_description,
+                previous_summary=stage_info.get("summary", ""),
+                retry_count=0,
+            )
+            self.queue.enqueue(current, task)
+            # 更新进度标记为 pending
+            stage_info["status"] = "pending"
+            state.stages[current] = stage_info
+            self.store.save_state(project_id, state)
+            print(f"[✓] {project_id}: {current} 已重新入队等待执行")
+        else:
+            raise ValueError(f"未知操作: {action}，仅支持 approve / rerun")
+
     def _execute_via_claude(self, task: ProjectTask) -> StageResult:
         """通过 Claude Code 执行一个阶段任务
 
@@ -414,6 +457,10 @@ def main():
     parser.add_argument("--stage", "-s", type=str, help="处理指定阶段")
     parser.add_argument("--create", "-c", nargs=2, metavar=("NAME", "DESC"),
                         help="创建新项目")
+    parser.add_argument("--resume", "-r", type=str, metavar="ID",
+                        help="恢复 needs_review 项目")
+    parser.add_argument("--action", choices=["approve", "rerun"], default="approve",
+                        help="approve(审批放行，默认) / rerun(重新执行)")
     parser.add_argument("--dashboard", "-d", action="store_true", help="显示仪表盘")
 
     args = parser.parse_args()
@@ -423,6 +470,8 @@ def main():
         print(scheduler.dashboard())
     elif args.create:
         scheduler.create_project(args.create[0], args.create[1])
+    elif args.resume:
+        scheduler.resume_project(args.resume, args.action)
     elif args.watch:
         scheduler.run_loop(args.interval)
     elif args.project_id:

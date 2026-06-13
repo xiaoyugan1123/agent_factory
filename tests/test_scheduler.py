@@ -348,3 +348,79 @@ class TestRetryAndDeadLetter:
 
     def test_backoff_for_未知阶段默认60(self, rt_scheduler):
         assert rt_scheduler._backoff_for("unknown_stage") == 60
+
+
+class TestResumeProject:
+    """needs_review 复核重入集成测试"""
+
+    def _make_needs_review(self, scheduler, monkeypatch):
+        """在当前 scheduler 上创建一个处于 needs_review 状态的项目，返回 pid"""
+        scheduler.create_project("测试产品", "构想")
+        monkeypatch.setattr(
+            scheduler, "_auto_execute",
+            lambda t, p, s: StageResult(
+                project_id=t.project_id, stage=t.stage, status="success",
+                next_stage=Stage(t.stage).next().value,
+                metrics={"data_sources": 0, "competitors": 0},
+            ),
+        )
+        scheduler.process_stage()
+        return scheduler.store.list_projects()[0]["id"]
+
+    def test_approve_放行推进(self, gated_scheduler, monkeypatch):
+        pid = self._make_needs_review(gated_scheduler, monkeypatch)
+        state_before = gated_scheduler.store.load_state(pid)
+        assert state_before.stages["research"]["status"] == "needs_review"
+        assert state_before.current_stage == "research"
+
+        gated_scheduler.resume_project(pid, action="approve")
+        state_after = gated_scheduler.store.load_state(pid)
+        assert state_after.stages["research"]["status"] == "success"
+        assert state_after.current_stage == "analysis"
+
+    def test_rerun_重新入队(self, gated_scheduler, monkeypatch):
+        pid = self._make_needs_review(gated_scheduler, monkeypatch)
+
+        gated_scheduler.resume_project(pid, action="rerun")
+        # 任务重新入队
+        assert gated_scheduler.queue.queue_depth("research") == 1
+        tasks = gated_scheduler.queue.peek("research")
+        assert tasks[0].retry_count == 0  # 重置
+        # 状态变为 pending
+        state = gated_scheduler.store.load_state(pid)
+        assert state.stages["research"]["status"] == "pending"
+
+    def test_resume_非needs_review抛错(self, scheduler):
+        """active 状态不可 resume"""
+        scheduler.create_project("测试产品", "构想")
+        pid = scheduler.store.list_projects()[0]["id"]
+        with pytest.raises(ValueError, match="只有 needs_review"):
+            scheduler.resume_project(pid, action="approve")
+
+    def test_resume_不存在项目抛错(self, scheduler):
+        with pytest.raises(ValueError, match="项目不存在"):
+            scheduler.resume_project("ghost", action="approve")
+
+    def test_resume_未知操作抛错(self, gated_scheduler, monkeypatch):
+        pid = self._make_needs_review(gated_scheduler, monkeypatch)
+        with pytest.raises(ValueError, match="未知操作"):
+            gated_scheduler.resume_project(pid, action="invalid")
+
+    def test_approve_末阶段__完成状态(self, gated_scheduler, monkeypatch):
+        """approve release 阶段（无后继）→ next_stage 为空，状态 success"""
+        pid = self._make_needs_review(gated_scheduler, monkeypatch)
+        # 手动将项目推到最后阶段
+        state = gated_scheduler.store.load_state(pid)
+        state.current_stage = "release"
+        state.stages["release"] = {
+            "status": "needs_review",
+            "summary": "等待审批",
+            "artifacts": [],
+        }
+        state.stages["research"]["status"] = "success"
+        gated_scheduler.store.save_state(pid, state)
+
+        gated_scheduler.resume_project(pid, action="approve")
+        state_after = gated_scheduler.store.load_state(pid)
+        assert state_after.stages["release"]["status"] == "success"
+        assert state_after.current_stage == "release"  # 已是最后一阶段
