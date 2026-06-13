@@ -1,0 +1,100 @@
+# Agent Factory 流水线配置
+# 定义各阶段的队列、Worker 和执行参数
+
+stages:
+  research:
+    queue: research
+    worker: workers.research.ResearchWorker
+    input: product_idea          # 从用户输入开始
+    output_artifacts:
+      - market_report.md         # 市场规模报告
+      - competitor_analysis.json # 竞品分析
+      - user_persona.md          # 用户画像
+    quality_gates:
+      - min_data_sources: 3      # 至少3个数据源
+      - min_competitors: 5       # 至少5个竞品
+    retry:
+      max_retries: 3
+      backoff: 60
+
+  analysis:
+    queue: analysis
+    worker: workers.analysis.AnalysisWorker
+    input: research_artifacts
+    output_artifacts:
+      - data_analysis.md         # 数据分析
+      - direction_proposal.md    # 方向建议
+      - risk_matrix.json         # 风险矩阵
+    quality_gates:
+      - data_backed: true        # 必须有数据支撑
+      - risk_identified: true    # 必须识别风险
+    retry:
+      max_retries: 2
+      backoff: 30
+
+  design:
+    queue: design
+    worker: workers.design.DesignWorker
+    input: analysis_artifacts + product_config
+    output_artifacts:
+      - architecture.md          # 架构设计
+      - tech_stack.json          # 技术选型
+      - api_design.yaml          # API/模块设计
+    quality_gates:
+      - architecture_reviewed: true
+      - tech_justified: true
+    retry:
+      max_retries: 2
+      backoff: 60
+
+  develop:
+    queue: develop
+    worker: workers.develop.DevelopWorker
+    input: design_artifacts
+    output_artifacts:
+      - src/**                   # 源代码
+      - README.md                # 项目说明
+    quality_gates:
+      - build_success: true
+      - basic_run: true
+    retry:
+      max_retries: 3
+      backoff: 120
+
+  test:
+    queue: test
+    worker: workers.test.TestWorker
+    input: source_code + design_docs
+    output_artifacts:
+      - test_report.md           # 测试报告
+      - security_report.md       # 安全报告
+      - quality_report.md        # 质量报告
+    quality_gates:
+      - security_pass: true
+      - tests_pass: true
+    retry:
+      max_retries: 2
+      backoff: 60
+
+  release:
+    queue: release
+    worker: workers.release.ReleaseWorker
+    input: tested_artifacts
+    output_artifacts:
+      - package/**               # 打包产物
+      - release_notes.md         # 发布说明
+    quality_gates:
+      - package_success: true
+      - docs_complete: true
+      - human_approved: true     # 必须人工确认
+    retry:
+      max_retries: 1
+      backoff: 60
+
+# 全局设置
+global:
+  max_concurrent_projects: 3
+  token_budget_per_project: 500000
+  default_model_family: claude
+  log_level: INFO
+  output_dir: projects
